@@ -100,8 +100,15 @@ func (s *Session) Close() error {
 	return err
 }
 
-// func (s *Session) SetSystemMessage(msg string) {
-// 	s.mu.Lock()
-// 	defer s.mu.Unlock()
-// 	s.Messages = append([]types.Message{{Role: "system", Content: msg}}, s.Messages...)
-// }
+// SetSystemPrompt rewrites the system message in the session history, keeping
+// History() consistent when a mode switch swaps the prompt.
+func (s *Session) SetSystemPrompt(text string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.Messages) > 0 && s.Messages[0].Role == types.RoleSystem {
+		s.Messages[0].Content = text
+	}
+}

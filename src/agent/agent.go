@@ -34,6 +34,11 @@ type Agent struct {
 	Environment env.Environment
 	Session     *Session
 	Context     *agentcontext.Context
+	// Interceptor, when set, is consulted before each tool call in
+	// executeRuns. It returns (output, true) to record a synthetic result
+	// without executing the tool (e.g. a plan-mode guard), or (zero, false)
+	// to run the call normally.
+	Interceptor func(types.ToolCall) (types.ExecutionOutput, bool)
 }
 
 func NewAgent(cfg *AgentConfig, client llm.ModelClient, environ env.Environment, model string, contextEnabled bool) (*Agent, error) {
@@ -101,6 +106,17 @@ func (a *Agent) SetModel(model string) {
 	a.Model = model
 	if a.Session != nil {
 		a.Session.SetModel(model)
+	}
+}
+
+// setSystemPrompt rewrites the system message at the front of the history so
+// mode switches take effect on the next model call.
+func (a *Agent) setSystemPrompt(text string) {
+	if len(a.Messages) > 0 && a.Messages[0].Role == types.RoleSystem {
+		a.Messages[0].Content = text
+	}
+	if a.Session != nil {
+		a.Session.SetSystemPrompt(text)
 	}
 }
 
@@ -198,7 +214,16 @@ func (a *Agent) respond(ctx context.Context) (types.Message, error) {
 func (a *Agent) executeRuns(ctx context.Context, calls []types.ToolCall) ([]types.ExecutionOutput, error) {
 	outputs := make([]types.ExecutionOutput, 0, len(calls))
 	for _, call := range calls {
-		out := a.Environment.Execute(ctx, call)
+		out := types.ExecutionOutput{}
+		if a.Interceptor != nil {
+			if synthetic, handled := a.Interceptor(call); handled {
+				out = synthetic
+			} else {
+				out = a.Environment.Execute(ctx, call)
+			}
+		} else {
+			out = a.Environment.Execute(ctx, call)
+		}
 		outputs = append(outputs, out)
 		if err := a.appendMessage(types.Message{
 			Role:       types.RoleTool,

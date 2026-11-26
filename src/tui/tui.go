@@ -32,6 +32,7 @@ const (
 	inTask
 	inLimits
 	inReject
+	inPlan
 )
 
 type inputResult struct {
@@ -59,6 +60,7 @@ type inputReqMsg struct {
 	kind     inputKind
 	title    string
 	commands []string
+	plan     string // plan text for inPlan
 	reply    chan inputResult
 }
 type limitsReqMsg struct {
@@ -271,6 +273,15 @@ func (a *App) AskExit() (string, error) {
 	return a.await(reply)
 }
 
+// AskPlan presents the plan-review dialog and returns the chosen option
+// text: "" approves the plan (confirm mode), "/y" approves and switches to
+// yolo, "/u" switches to human mode, free text is feedback for the plan.
+func (a *App) AskPlan(plan string) (string, error) {
+	reply := make(chan inputResult, 1)
+	a.prog.Send(inputReqMsg{kind: inPlan, plan: plan, reply: reply})
+	return a.await(reply)
+}
+
 func (a *App) await(reply chan inputResult) (string, error) {
 	var res inputResult
 	select {
@@ -472,12 +483,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case inputReqMsg:
 		m.working = false
 		m.menu.close()
-		if msg.kind == inConfirm || msg.kind == inExit {
+		switch msg.kind {
+		case inConfirm, inExit, inPlan:
 			d := &dialog{reply: msg.reply}
-			if msg.kind == inConfirm {
+			switch msg.kind {
+			case inConfirm:
 				d.kind, d.commands, d.options = dlgConfirm, msg.commands, confirmOptions()
-			} else {
+			case inExit:
 				d.kind, d.options = dlgExit, exitOptions()
+			case inPlan:
+				d.kind, d.plan, d.options = dlgPlan, msg.plan, planOptions()
 			}
 			m.dlg = d
 			m.layout()
@@ -781,6 +796,10 @@ func (m *model) handleDialogKey(key string) (tea.Model, tea.Cmd) {
 			m.dlg = nil
 		case dlgConfirm:
 			m.swapComposer(inReject, "Rejecting — what went wrong?", "what should the agent do instead? · ctrl-c=abort")
+		case dlgPlan:
+			// esc keeps the plan on the table but interrupts, so the user
+			// can say what to do next (abort with ctrl-c).
+			m.resolveReply(d.reply, inputResult{interrupted: true})
 		default: // exit: esc finishes
 			m.resolveReply(d.reply, inputResult{})
 		}
@@ -819,18 +838,26 @@ func (m *model) handleDialogKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "n":
-		if d.kind == dlgExit {
+		switch d.kind {
+		case dlgExit:
 			d.selected = 1
-			return m, m.pickDialogOption()
+		case dlgPlan:
+			d.selected = 2 // give feedback
+		default:
+			return m, nil
 		}
-		return m, nil
+		return m, m.pickDialogOption()
 
 	case "h":
-		if d.kind == dlgExit {
+		switch d.kind {
+		case dlgExit:
 			d.selected = 2
-			return m, m.pickDialogOption()
+		case dlgPlan:
+			d.selected = 3 // switch to human mode
+		default:
+			return m, nil
 		}
-		return m, nil
+		return m, m.pickDialogOption()
 
 	case "q":
 		if d.kind == dlgHelp {
@@ -858,7 +885,11 @@ func (m *model) pickDialogOption() tea.Cmd {
 	}
 	switch o.action {
 	case dlgReject:
-		m.swapComposer(inReject, "Rejecting — what went wrong?", m.placeholderFor(inReject))
+		title, ph := "Rejecting — what went wrong?", m.placeholderFor(inReject)
+		if d.kind == dlgPlan {
+			title, ph = "Give feedback on the plan", "what should change in the plan? · ctrl-c=abort"
+		}
+		m.swapComposer(inReject, title, ph)
 	case dlgNewTask:
 		m.swapComposer(inTask, "New task", m.placeholderFor(inTask))
 	default:

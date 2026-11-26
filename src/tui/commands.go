@@ -136,6 +136,7 @@ func (m *model) commands() []slashCommand {
 		{name: "/u", desc: "human mode"},
 		{name: "/c", desc: "confirm mode"},
 		{name: "/y", desc: "yolo mode"},
+		{name: "/p", desc: "plan mode"},
 	}
 	if m.app == nil || m.app.memory == nil {
 		return cmds

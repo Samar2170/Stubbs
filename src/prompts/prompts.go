@@ -7,3 +7,6 @@ var RepoMap string
 
 //go:embed compaction-prompt.md
 var CompactionPrompt string
+
+//go:embed plan-mode.md
+var PlanMode string

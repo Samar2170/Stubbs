@@ -14,6 +14,7 @@ const (
 	dlgConfirm
 	dlgExit
 	dlgModels
+	dlgPlan
 )
 
 // dlgAction describes what picking an option does.
@@ -34,6 +35,7 @@ type dlgOption struct {
 type dialog struct {
 	kind     dialogKind
 	commands []string         // shown in the confirm dialog
+	plan     string           // shown context in the plan dialog (options only)
 	reply    chan inputResult // nil for the help overlay
 	options  []dlgOption
 	all      []dlgOption // unfiltered options (models picker)
@@ -110,6 +112,18 @@ func exitOptions() []dlgOption {
 	}
 }
 
+// planOptions maps onto the agent's finishPlan semantics: "" approves the
+// plan (confirm mode), "/y" approves and switches to yolo, dlgReject swaps
+// to a feedback composer, "/u" switches to human mode.
+func planOptions() []dlgOption {
+	return []dlgOption{
+		{label: "Approve — implement (confirm mode)", text: ""},
+		{label: "Approve — switch to yolo and implement", text: "/y"},
+		{label: "Give feedback on the plan", action: dlgReject},
+		{label: "Switch to human mode", text: "/u"},
+	}
+}
+
 func newHelpDialog() *dialog {
 	return &dialog{kind: dlgHelp}
 }
@@ -137,7 +151,7 @@ func (d *dialog) render(width int, s styles) string {
 		lines = append(lines, helpRows(
 			[2]string{"/", "open the command menu"},
 			[2]string{"/h", "this help"},
-			[2]string{"/u /c /y", "human · confirm · yolo mode"},
+			[2]string{"/u /c /y /p", "human · confirm · yolo · plan mode"},
 			[2]string{"/models", "switch model"},
 			[2]string{"/m", "expand input box"},
 			[2]string{"q", "end run (limits prompt)"},
@@ -148,6 +162,8 @@ func (d *dialog) render(width int, s styles) string {
 			lines = append(lines, wrapAt(cw).Render(s.faint.Render("→ "+c)))
 		}
 		lines = append(lines, "")
+	case dlgPlan:
+		lines = append(lines, s.agent.Render("plan ready — review the steps above"), "")
 	case dlgModels:
 		lines = append(lines, s.agent.Render("select model"))
 		if d.filter != "" {
