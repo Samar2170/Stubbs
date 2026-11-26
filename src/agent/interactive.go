@@ -75,6 +75,12 @@ func modeCommand(s string) (Mode, bool) {
 	return m, ok
 }
 
+// ModeCommand maps a bare mode slash command ("/u", "/c", "/y", "/p") to its
+// mode; ok is false when s is not a mode command.
+func ModeCommand(s string) (Mode, bool) {
+	return modeCommand(s)
+}
+
 type UI interface {
 	Info(format string, args ...any)
 	Assistant(step int, cost float32, msg types.Message)
@@ -168,6 +174,10 @@ func (ia *InteractiveAgent) applyModeEffects(m Mode) {
 		ia.cfg.BashTool.ReadOnly = m == ModePlan
 	}
 }
+
+// SetMode switches the interaction mode from outside the run loop, e.g.
+// when the user types a mode command at the task prompt before Run starts.
+func (ia *InteractiveAgent) SetMode(m Mode) { ia.applyMode(m) }
 
 // SetModel switches the active model and reports the change to the UI.
 func (ia *InteractiveAgent) SetModel(model string) {

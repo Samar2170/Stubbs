@@ -122,6 +122,7 @@ type App struct {
 	interrupt func()
 	modelsFn  func() ([]ModelChoice, error)
 	switchFn  func(id string) error
+	modeFn    func(agent.Mode)
 	memory    *MemoryHandlers
 	autoQuit  bool
 	closed    chan struct{}
@@ -161,6 +162,12 @@ func (a *App) SetModelHandlers(fetch func() ([]ModelChoice, error), switchTo fun
 // SetMemoryHandlers wires the callbacks used by the /remember, /forget and
 // /memory commands.
 func (a *App) SetMemoryHandlers(h MemoryHandlers) { a.memory = &h }
+
+// SetModeHandler wires the callback used when the user submits a bare mode
+// command (/u /c /y /p) at the task composer: the agent switches mode and the
+// composer keeps asking for the task instead of sending the command to the
+// model.
+func (a *App) SetModeHandler(f func(agent.Mode)) { a.modeFn = f }
 
 // Run runs the TUI until the user quits. When it returns, any prompt that is
 // still waiting for an answer is released so the agent goroutine can stop.
@@ -934,6 +941,19 @@ func (m *model) loadModels() tea.Cmd {
 	}
 }
 
+// switchAgentMode switches the agent's interaction mode. It runs off the
+// Update loop because the callback notifies the UI (mode badge, info lines)
+// via prog.Send, which blocks until the event loop is free to receive.
+func (m *model) switchAgentMode(mode agent.Mode) tea.Cmd {
+	app := m.app
+	return func() tea.Msg {
+		if app != nil && app.modeFn != nil {
+			app.modeFn(mode)
+		}
+		return nil
+	}
+}
+
 func (m *model) generateRepoMap() tea.Cmd {
 	app := m.app
 	return func() tea.Msg {
@@ -1111,6 +1131,16 @@ func (m *model) submitPending() tea.Cmd {
 		m.ta.Reset()
 		m.menu.close()
 		return cmd
+	}
+	// TUI-side: a bare mode command at the task prompt switches the agent's
+	// mode and keeps the prompt pending instead of starting a run whose first
+	// message would be the command itself.
+	if m.pending.kind == inTask {
+		if mode, ok := agent.ModeCommand(trimmedText); ok {
+			m.ta.Reset()
+			m.menu.close()
+			return m.switchAgentMode(mode)
+		}
 	}
 	// Echo conversation messages into the transcript so the user can see
 	// (and select) their own input. Commands in human mode are rendered by

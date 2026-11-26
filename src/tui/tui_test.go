@@ -165,6 +165,69 @@ func TestExitDialogNewTaskSwapsComposer(t *testing.T) {
 	}
 }
 
+func TestTaskPromptModeCommandSwitchesMode(t *testing.T) {
+	cases := map[string]agent.Mode{
+		"/u": agent.ModeHuman,
+		"/c": agent.ModeConfirm,
+		"/y": agent.ModeYolo,
+		"/p": agent.ModePlan,
+	}
+	for cmd, want := range cases {
+		m := testModel()
+		var got agent.Mode
+		m.app = &App{modeFn: func(mode agent.Mode) { got = mode }}
+		reply := make(chan inputResult, 1)
+		m.pending = &pendingInput{kind: inTask, reply: reply}
+		m.ta.SetValue(cmd)
+		switchCmd := m.submitPending()
+		if switchCmd == nil {
+			t.Fatalf("%s must return the mode-switch command", cmd)
+		}
+		switchCmd()
+		if got != want {
+			t.Errorf("%s switched to mode %v, want %v", cmd, got, want)
+		}
+		if len(reply) != 0 {
+			t.Errorf("%s must not resolve the task prompt", cmd)
+		}
+		if m.ta.Value() != "" {
+			t.Errorf("%s should clear the composer", cmd)
+		}
+	}
+}
+
+func TestTaskPromptModeCommandNotEchoed(t *testing.T) {
+	m := testModel()
+	m.app = &App{modeFn: func(agent.Mode) {}}
+	reply := make(chan inputResult, 1)
+	m.pending = &pendingInput{kind: inTask, reply: reply}
+	m.ta.SetValue("/p")
+	if cmd := m.submitPending(); cmd != nil {
+		cmd()
+	}
+	for _, b := range m.blocks {
+		if ub, ok := b.(userBlock); ok && strings.TrimSpace(ub.text) == "/p" {
+			t.Error("mode command must not be echoed as a user message")
+		}
+	}
+}
+
+func TestTaskPromptFreeTextStillSubmits(t *testing.T) {
+	m := testModel()
+	switched := false
+	m.app = &App{modeFn: func(agent.Mode) { switched = true }}
+	reply := make(chan inputResult, 1)
+	m.pending = &pendingInput{kind: inTask, reply: reply}
+	m.ta.SetValue("fix the bug /p later")
+	m.submitPending()
+	if switched {
+		t.Error("free text containing a slash token must not switch modes")
+	}
+	if res := <-reply; res.text != "fix the bug /p later" {
+		t.Errorf("task resolved %q", res.text)
+	}
+}
+
 func planDialog(reply chan inputResult) *dialog {
 	return &dialog{kind: dlgPlan, options: planOptions(), reply: reply}
 }

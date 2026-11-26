@@ -154,6 +154,7 @@ func run() error {
 		return err
 	}
 	app.SetInterrupt(ia.Interrupt)
+	app.SetModeHandler(ia.SetMode)
 	app.SetModelHandlers(func() ([]tui.ModelChoice, error) {
 		mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
