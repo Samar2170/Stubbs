@@ -50,6 +50,10 @@ type bashSandbox struct {
 	// AllowUnsandboxed runs unconfined when no backend is available instead of
 	// failing. It is only consulted when confinement is requested.
 	AllowUnsandboxed bool
+	// ReadOnly makes the whole sandbox read-only: Root is bind-mounted
+	// read-only and a private tmpfs home is used, so nothing can be written.
+	// Plan mode runs commands this way in addition to its command allowlist.
+	ReadOnly bool
 	// LookPath is injectable for tests; defaults to exec.LookPath.
 	LookPath func(string) (string, error)
 }
@@ -96,7 +100,7 @@ func (s bashSandbox) Command(cmd string) (commandSpec, error) {
 				return commandSpec{}, fmt.Errorf("create sandbox home %s: %w", home, err)
 			}
 		}
-		return commandSpec{Argv: bwrapArgv(bwrap, root, work, home, cmd), Dir: work, Sandboxed: true}, nil
+		return commandSpec{Argv: bwrapArgv(bwrap, root, work, home, s.ReadOnly, cmd), Dir: work, Sandboxed: true}, nil
 	default:
 		return commandSpec{}, fmt.Errorf("unknown bash sandbox backend %q", backend)
 	}
@@ -136,7 +140,7 @@ func probeSandbox(bwrap string) bool {
 	return cmd.Run() == nil
 }
 
-func bwrapArgv(bwrap, root, work, home, cmd string) []string {
+func bwrapArgv(bwrap, root, work, home string, readOnly bool, cmd string) []string {
 	argv := []string{
 		bwrap,
 		"--ro-bind", "/", "/",
@@ -146,12 +150,19 @@ func bwrapArgv(bwrap, root, work, home, cmd string) []string {
 		"--clearenv",
 		"--setenv", "PATH", sandboxPath,
 		"--unshare-net",
-		"--bind", root, root,
 	}
-	if home != "" {
-		argv = append(argv, "--bind", home, home, "--setenv", "HOME", home)
-	} else {
+	if readOnly {
+		// Nothing is writable: the root stays read-only and HOME moves to a
+		// private tmpfs, so even caches cannot be written.
+		argv = append(argv, "--ro-bind", root, root)
 		argv = append(argv, "--dir", sandboxHome, "--setenv", "HOME", sandboxHome)
+	} else {
+		argv = append(argv, "--bind", root, root)
+		if home != "" {
+			argv = append(argv, "--bind", home, home, "--setenv", "HOME", home)
+		} else {
+			argv = append(argv, "--dir", sandboxHome, "--setenv", "HOME", sandboxHome)
+		}
 	}
 	argv = append(argv,
 		"--unshare-pid",

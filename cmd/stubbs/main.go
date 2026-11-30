@@ -47,6 +47,7 @@ func run() error {
 	stepsF := fs.IntP("step-limit", "s", defaultStepLimit, "max number of steps")
 	yoloF := fs.BoolP("yolo", "y", false, "run in yolo mode (execute without confirmation)")
 	humanF := fs.BoolP("human", "H", false, "start in human mode (you type the commands)")
+	planF := fs.BoolP("plan", "p", false, "start in plan mode (read-only exploration; the agent proposes a plan for approval)")
 	whitelistF := fs.StringSlice("whitelist", nil, "regex whitelist of commands that skip confirmation (confirm mode)")
 	workdirF := fs.StringP("workdir", "C", "", "working directory the agent's tools are confined to (default: current directory)")
 	readSecretsF := fs.Bool("read-secrets", false, "allow the @ picker to attach .env/secret files")
@@ -92,6 +93,8 @@ func run() error {
 
 	mode := agent.ModeConfirm
 	switch {
+	case *planF:
+		mode = agent.ModePlan
 	case *yoloF:
 		mode = agent.ModeYolo
 	case *humanF:
@@ -134,6 +137,7 @@ func run() error {
 		ConfirmExit:      mode == agent.ModeConfirm && !*exitNowF,
 		AutoQuit:         *autoQuitF,
 		BashConfined:     bashConfined,
+		BashTool:         bashTool,
 		Workdir:          workdir,
 	}
 
@@ -150,6 +154,7 @@ func run() error {
 		return err
 	}
 	app.SetInterrupt(ia.Interrupt)
+	app.SetModeHandler(ia.SetMode)
 	app.SetModelHandlers(func() ([]tui.ModelChoice, error) {
 		mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()

@@ -19,7 +19,7 @@ func requireSandbox(t *testing.T) {
 }
 
 func TestBwrapArgvConfinesReadsWritesAndNetwork(t *testing.T) {
-	argv := bwrapArgv("/usr/bin/bwrap", "/work", "/work/sub", "/home/me", "echo hi")
+	argv := bwrapArgv("/usr/bin/bwrap", "/work", "/work/sub", "/home/me", false, "echo hi")
 	joined := strings.Join(argv, " ")
 
 	for _, want := range []string{
@@ -39,7 +39,7 @@ func TestBwrapArgvConfinesReadsWritesAndNetwork(t *testing.T) {
 }
 
 func TestBwrapArgvPrivateHome(t *testing.T) {
-	argv := bwrapArgv("bwrap", "/work", "/work", "", "true")
+	argv := bwrapArgv("bwrap", "/work", "/work", "", false, "true")
 	joined := strings.Join(argv, " ")
 
 	if !strings.Contains(joined, "--dir "+sandboxHome) {
@@ -47,6 +47,50 @@ func TestBwrapArgvPrivateHome(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--setenv HOME "+sandboxHome) {
 		t.Errorf("expected HOME=%s in:\n%s", sandboxHome, joined)
+	}
+}
+
+func TestBwrapArgvReadOnly(t *testing.T) {
+	argv := bwrapArgv("bwrap", "/work", "/work", "/home/me", true, "ls")
+	joined := strings.Join(argv, " ")
+
+	if !strings.Contains(joined, "--ro-bind /work /work") {
+		t.Errorf("read-only sandbox must ro-bind the root:\n%s", joined)
+	}
+	if strings.Contains(joined, "--bind /work /work") {
+		t.Errorf("read-only sandbox must not bind the root writable:\n%s", joined)
+	}
+	if strings.Contains(joined, "--bind /home/me") {
+		t.Errorf("read-only sandbox must not mount a host home:\n%s", joined)
+	}
+	if !strings.Contains(joined, "--setenv HOME "+sandboxHome) {
+		t.Errorf("read-only sandbox should use a tmpfs home:\n%s", joined)
+	}
+}
+
+func TestBashSandboxReadOnlyBlocksWorkdirWrites(t *testing.T) {
+	requireSandbox(t)
+
+	root := t.TempDir()
+	b := NewBashTool()
+	b.Dir = root
+	b.Confine = true
+	b.ReadOnly = true
+
+	out := b.Execute(context.Background(), `{"command":"echo hi > blocked.txt"}`)
+	if out.Code == 0 {
+		t.Fatalf("write inside a read-only sandbox unexpectedly succeeded: %+v", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "blocked.txt")); err == nil {
+		t.Fatal("file was written despite ReadOnly sandbox")
+	}
+	// Reads still work inside the read-only sandbox.
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out = b.Execute(context.Background(), `{"command":"cat keep.txt"}`)
+	if out.Code != 0 || strings.TrimSpace(out.Output) != "x" {
+		t.Fatalf("read-only sandbox broke reads: %+v", out)
 	}
 }
 

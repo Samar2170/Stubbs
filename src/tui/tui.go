@@ -32,6 +32,7 @@ const (
 	inTask
 	inLimits
 	inReject
+	inPlan
 )
 
 type inputResult struct {
@@ -59,6 +60,7 @@ type inputReqMsg struct {
 	kind     inputKind
 	title    string
 	commands []string
+	plan     string // plan text for inPlan
 	reply    chan inputResult
 }
 type limitsReqMsg struct {
@@ -120,6 +122,7 @@ type App struct {
 	interrupt func()
 	modelsFn  func() ([]ModelChoice, error)
 	switchFn  func(id string) error
+	modeFn    func(agent.Mode)
 	memory    *MemoryHandlers
 	autoQuit  bool
 	closed    chan struct{}
@@ -159,6 +162,12 @@ func (a *App) SetModelHandlers(fetch func() ([]ModelChoice, error), switchTo fun
 // SetMemoryHandlers wires the callbacks used by the /remember, /forget and
 // /memory commands.
 func (a *App) SetMemoryHandlers(h MemoryHandlers) { a.memory = &h }
+
+// SetModeHandler wires the callback used when the user submits a bare mode
+// command (/u /c /y /p) at the task composer: the agent switches mode and the
+// composer keeps asking for the task instead of sending the command to the
+// model.
+func (a *App) SetModeHandler(f func(agent.Mode)) { a.modeFn = f }
 
 // Run runs the TUI until the user quits. When it returns, any prompt that is
 // still waiting for an answer is released so the agent goroutine can stop.
@@ -268,6 +277,15 @@ func (a *App) AskConfirm(commands []string) (string, error) {
 func (a *App) AskExit() (string, error) {
 	reply := make(chan inputResult, 1)
 	a.prog.Send(inputReqMsg{kind: inExit, reply: reply})
+	return a.await(reply)
+}
+
+// AskPlan presents the plan-review dialog and returns the chosen option
+// text: "" approves the plan (confirm mode), "/y" approves and switches to
+// yolo, "/u" switches to human mode, free text is feedback for the plan.
+func (a *App) AskPlan(plan string) (string, error) {
+	reply := make(chan inputResult, 1)
+	a.prog.Send(inputReqMsg{kind: inPlan, plan: plan, reply: reply})
 	return a.await(reply)
 }
 
@@ -472,12 +490,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case inputReqMsg:
 		m.working = false
 		m.menu.close()
-		if msg.kind == inConfirm || msg.kind == inExit {
+		switch msg.kind {
+		case inConfirm, inExit, inPlan:
 			d := &dialog{reply: msg.reply}
-			if msg.kind == inConfirm {
+			switch msg.kind {
+			case inConfirm:
 				d.kind, d.commands, d.options = dlgConfirm, msg.commands, confirmOptions()
-			} else {
+			case inExit:
 				d.kind, d.options = dlgExit, exitOptions()
+			case inPlan:
+				d.kind, d.plan, d.options = dlgPlan, msg.plan, planOptions()
 			}
 			m.dlg = d
 			m.layout()
@@ -781,6 +803,10 @@ func (m *model) handleDialogKey(key string) (tea.Model, tea.Cmd) {
 			m.dlg = nil
 		case dlgConfirm:
 			m.swapComposer(inReject, "Rejecting — what went wrong?", "what should the agent do instead? · ctrl-c=abort")
+		case dlgPlan:
+			// esc keeps the plan on the table but interrupts, so the user
+			// can say what to do next (abort with ctrl-c).
+			m.resolveReply(d.reply, inputResult{interrupted: true})
 		default: // exit: esc finishes
 			m.resolveReply(d.reply, inputResult{})
 		}
@@ -819,18 +845,26 @@ func (m *model) handleDialogKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "n":
-		if d.kind == dlgExit {
+		switch d.kind {
+		case dlgExit:
 			d.selected = 1
-			return m, m.pickDialogOption()
+		case dlgPlan:
+			d.selected = 2 // give feedback
+		default:
+			return m, nil
 		}
-		return m, nil
+		return m, m.pickDialogOption()
 
 	case "h":
-		if d.kind == dlgExit {
+		switch d.kind {
+		case dlgExit:
 			d.selected = 2
-			return m, m.pickDialogOption()
+		case dlgPlan:
+			d.selected = 3 // switch to human mode
+		default:
+			return m, nil
 		}
-		return m, nil
+		return m, m.pickDialogOption()
 
 	case "q":
 		if d.kind == dlgHelp {
@@ -858,7 +892,11 @@ func (m *model) pickDialogOption() tea.Cmd {
 	}
 	switch o.action {
 	case dlgReject:
-		m.swapComposer(inReject, "Rejecting — what went wrong?", m.placeholderFor(inReject))
+		title, ph := "Rejecting — what went wrong?", m.placeholderFor(inReject)
+		if d.kind == dlgPlan {
+			title, ph = "Give feedback on the plan", "what should change in the plan? · ctrl-c=abort"
+		}
+		m.swapComposer(inReject, title, ph)
 	case dlgNewTask:
 		m.swapComposer(inTask, "New task", m.placeholderFor(inTask))
 	default:
@@ -900,6 +938,19 @@ func (m *model) loadModels() tea.Cmd {
 		}
 		models, err := app.modelsFn()
 		return modelsLoadedMsg{models: models, err: err}
+	}
+}
+
+// switchAgentMode switches the agent's interaction mode. It runs off the
+// Update loop because the callback notifies the UI (mode badge, info lines)
+// via prog.Send, which blocks until the event loop is free to receive.
+func (m *model) switchAgentMode(mode agent.Mode) tea.Cmd {
+	app := m.app
+	return func() tea.Msg {
+		if app != nil && app.modeFn != nil {
+			app.modeFn(mode)
+		}
+		return nil
 	}
 }
 
@@ -1080,6 +1131,16 @@ func (m *model) submitPending() tea.Cmd {
 		m.ta.Reset()
 		m.menu.close()
 		return cmd
+	}
+	// TUI-side: a bare mode command at the task prompt switches the agent's
+	// mode and keeps the prompt pending instead of starting a run whose first
+	// message would be the command itself.
+	if m.pending.kind == inTask {
+		if mode, ok := agent.ModeCommand(trimmedText); ok {
+			m.ta.Reset()
+			m.menu.close()
+			return m.switchAgentMode(mode)
+		}
 	}
 	// Echo conversation messages into the transcript so the user can see
 	// (and select) their own input. Commands in human mode are rendered by

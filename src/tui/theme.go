@@ -119,6 +119,8 @@ func (s styles) modeBadge(mode string) string {
 		return s.badge("human", s.pal.user)
 	case "yolo":
 		return s.badge("yolo", s.pal.err)
+	case "plan":
+		return s.badge("plan", s.pal.accent)
 	default:
 		return s.badge("confirm", s.pal.warning)
 	}

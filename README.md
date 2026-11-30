@@ -12,11 +12,14 @@ catalog can drive it — including switching models mid-session.
 
 - **Interactive TUI** (Bubble Tea) with streaming tool output, collapsible tool
   blocks, markdown-ish rendering and a `@` file/directory picker.
-- **Three modes** — `confirm` (ask before each command, the default), `yolo`
-  (run everything), and `human` (you type the commands, the model watches).
+- **Four modes** — `confirm` (ask before each command, the default), `yolo`
+  (run everything), `human` (you type the commands, the model watches), and
+  `plan` (read-only exploration; the agent researches and proposes a plan,
+  which you approve, revise or reject before anything is implemented).
 - **Sandboxed bash** — when `bwrap` is available, commands run with the host
   filesystem read-only, writes confined to the working directory, no network,
-  and a cleared environment (`--workdir` sets the root).
+  and a cleared environment (`--workdir` sets the root). Plan mode mounts even
+  the working directory read-only.
 - **Budgets** — step and dollar limits, enforced per turn, adjustable on the fly.
 - **Sessions** — every conversation is appended to a JSONL transcript under
   `.stubbs/sessions/`, and a run can be exported with `--output` as a
@@ -66,6 +69,9 @@ overrides: `STUBBS_PROVIDER`, `STUBBS_MODEL`, `STUBBS_ENV`, `STUBBS_THEME`.
 # Solve a task (prompts for confirmation before running commands)
 ./stubbs -t "add a healthcheck endpoint and a test for it"
 
+# Plan first: read-only exploration, then approve the plan to implement
+./stubbs -p -t "add a healthcheck endpoint and a test for it"
+
 # Read the task from stdin
 cat issue.txt | ./stubbs -t -
 
@@ -86,6 +92,7 @@ cat issue.txt | ./stubbs -t -
 | `-s, --step-limit` | Maximum number of agent steps (default 24) |
 | `-y, --yolo` | Execute without confirmation |
 | `-H, --human` | Start in human mode |
+| `-p, --plan` | Start in plan mode (read-only exploration, plan approval) |
 | `--whitelist` | Regexes for commands that skip confirmation |
 | `-C, --workdir` | Directory tools are confined to (default: cwd) |
 | `--read-secrets` | Let the `@` picker attach `.env`-style files |
@@ -99,7 +106,7 @@ cat issue.txt | ./stubbs -t -
 
 | Input | Action |
 |---|---|
-| `/y`, `/c`, `/u` | Switch to yolo, confirm or human mode |
+| `/y`, `/c`, `/u`, `/p` | Switch to yolo, confirm, human or plan mode |
 | `/models` | Browse and switch the active model |
 | `/m` | Expand the composer for multiline input |
 | `/h` | Show help |
@@ -112,15 +119,15 @@ cat issue.txt | ./stubbs -t -
 
 ```
 cmd/stubbs/     CLI entrypoint: flags, config resolution, wiring, run summary
-src/agent/      Agent loop, interactive agent (modes, approvals, interrupts),
-                session transcripts, context accounting
+src/agent/      Agent loop, interactive agent (modes, approvals, plan review,
+                interrupts), session transcripts, context accounting
 src/llm/        OpenRouter client, streaming/retries, model catalog
 src/tools/      BashTool (timeouts, output caps) and the bwrap sandbox
 src/env/        Environment abstraction and local execution
 src/types/      Tool contract, Registry, messages
 src/tui/        Bubble Tea UI, dialogs, mention picker, themes, config wizard
 src/config/     config.yaml + .env loading, atomic saves, legacy migration
-src/prompts/    Embedded prompt fragments (repo map)
+src/prompts/    Embedded prompt fragments (repo map, plan mode, compaction)
 bench/          SWE-bench Verified harness (see bench/README.md)
 bench/polyglot/ Aider Polyglot dev-loop harness (see bench/polyglot/README.md)
 ```

@@ -34,6 +34,10 @@ type BashTool struct {
 	// AllowUnsandboxed runs commands unconfined when Confine is set but no
 	// sandbox backend is available, instead of failing.
 	AllowUnsandboxed bool
+	// ReadOnly runs commands in a fully read-only sandbox (nothing can be
+	// written, including the working directory). It only takes effect when
+	// Confinement is active; plan mode toggles it.
+	ReadOnly bool
 	// LookPath is injectable for tests; defaults to exec.LookPath.
 	LookPath func(string) (string, error)
 }
@@ -100,6 +104,7 @@ func (b *BashTool) Execute(ctx context.Context, args string) types.ExecutionOutp
 			Backend:          b.SandboxBackend,
 			Home:             b.SandboxHome,
 			AllowUnsandboxed: b.AllowUnsandboxed,
+			ReadOnly:         b.ReadOnly,
 			LookPath:         b.LookPath,
 		}.Command(input.Command))
 		switch {

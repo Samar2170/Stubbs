@@ -9,6 +9,8 @@ import (
 	"strings"
 	"stubbs/src/env"
 	"stubbs/src/llm"
+	"stubbs/src/prompts"
+	"stubbs/src/tools"
 	"stubbs/src/types"
 	"sync"
 	"sync/atomic"
@@ -30,6 +32,7 @@ const (
 	ModeHuman Mode = iota
 	ModeConfirm
 	ModeYolo
+	ModePlan
 )
 
 func ParseMode(s string) (Mode, error) {
@@ -40,8 +43,10 @@ func ParseMode(s string) (Mode, error) {
 		return ModeConfirm, nil
 	case "yolo":
 		return ModeYolo, nil
+	case "plan":
+		return ModePlan, nil
 	}
-	return ModeConfirm, fmt.Errorf("unknown mode %q (want human, confirm or yolo)", s)
+	return ModeConfirm, fmt.Errorf("unknown mode %q (want human, confirm, yolo or plan)", s)
 }
 
 func (m Mode) String() string {
@@ -52,6 +57,8 @@ func (m Mode) String() string {
 		return "confirm"
 	case ModeYolo:
 		return "yolo"
+	case ModePlan:
+		return "plan"
 	}
 	return "confirm"
 }
@@ -60,11 +67,18 @@ var modeCommands = map[string]Mode{
 	"/u": ModeHuman,
 	"/c": ModeConfirm,
 	"/y": ModeYolo,
+	"/p": ModePlan,
 }
 
 func modeCommand(s string) (Mode, bool) {
 	m, ok := modeCommands[s]
 	return m, ok
+}
+
+// ModeCommand maps a bare mode slash command ("/u", "/c", "/y", "/p") to its
+// mode; ok is false when s is not a mode command.
+func ModeCommand(s string) (Mode, bool) {
+	return modeCommand(s)
 }
 
 type UI interface {
@@ -78,6 +92,7 @@ type UI interface {
 	AskCommand() (string, error)
 	AskComment() (string, error)
 	AskExit() (string, error)
+	AskPlan(plan string) (string, error)
 	AskNewLimits(curSteps, stepLimit int, curCost, costLimit float32) (steps int, cost float32, ok bool, err error)
 }
 
@@ -90,6 +105,9 @@ type InteractiveConfig struct {
 	// BashConfined reports that bash runs sandboxed (writes confined to the
 	// working directory, network unshared), so its commands skip confirmation.
 	BashConfined bool
+	// BashTool, when set, lets plan mode toggle the tool's read-only sandbox.
+	// Optional: without it plan mode relies on the command interceptor alone.
+	BashTool *tools.BashTool
 	// Workdir is the root against which @file mentions in prompts are
 	// resolved. Empty disables mention expansion.
 	Workdir string
@@ -122,21 +140,44 @@ func NewInteractiveAgent(cfg InteractiveConfig, client llm.ModelClient, environ 
 		}
 		ia.whitelist = append(ia.whitelist, re)
 	}
+	ia.applyModeEffects(cfg.Mode)
 	return ia, nil
 }
 
 func (ia *InteractiveAgent) Mode() Mode { return ia.cfg.Mode }
 
-// SetMode switches the interaction mode and reports the change to the UI.
-func (ia *InteractiveAgent) SetMode(m Mode) {
+// applyMode switches the interaction mode: it swaps the system prompt,
+// installs or clears the plan-mode execution guard, and reports the change.
+func (ia *InteractiveAgent) applyMode(m Mode) {
 	if ia.cfg.Mode == m {
 		ia.ui.Info("Already in %s mode.", m)
 		return
 	}
 	ia.cfg.Mode = m
+	ia.applyModeEffects(m)
 	ia.ui.ModeChanged(m)
 	ia.ui.Info("Switched to %s mode.", m)
 }
+
+// applyModeEffects installs the prompt and execution guard for m without
+// notifying the UI; it is idempotent and safe at construction time.
+func (ia *InteractiveAgent) applyModeEffects(m Mode) {
+	switch m {
+	case ModePlan:
+		ia.Agent.setSystemPrompt(prompts.PlanMode)
+		ia.Agent.Interceptor = planModeInterceptor
+	default:
+		ia.Agent.setSystemPrompt(SYSTEM_TEMPLATE)
+		ia.Agent.Interceptor = nil
+	}
+	if ia.cfg.BashTool != nil {
+		ia.cfg.BashTool.ReadOnly = m == ModePlan
+	}
+}
+
+// SetMode switches the interaction mode from outside the run loop, e.g.
+// when the user types a mode command at the task prompt before Run starts.
+func (ia *InteractiveAgent) SetMode(m Mode) { ia.applyMode(m) }
 
 // SetModel switches the active model and reports the change to the UI.
 func (ia *InteractiveAgent) SetModel(model string) {
@@ -372,10 +413,10 @@ func (ia *InteractiveAgent) humanCommand() (cmd string, ok bool, err error) {
 		case input == "/m":
 			ia.ui.Info("Input is multiline already; use ctrl+e to expand it.")
 		case input == "/u":
-			ia.SetMode(ModeHuman) // prints "Already in human mode."
+			ia.applyMode(ModeHuman) // prints "Already in human mode."
 		default:
 			if m, isMode := modeCommand(input); isMode {
-				ia.SetMode(m)
+				ia.applyMode(m)
 				return "", false, nil // switching mode hands control back to the model
 			}
 			if strings.HasPrefix(input, "/") {
@@ -445,7 +486,7 @@ func (ia *InteractiveAgent) interruptComment() error {
 			continue
 		}
 		if m, isMode := modeCommand(text); isMode {
-			ia.SetMode(m)
+			ia.applyMode(m)
 			text = "Temporary interruption caught."
 		}
 		return ia.appendMessage(types.Message{
@@ -482,16 +523,25 @@ func (ia *InteractiveAgent) confirmCalls(calls []types.ToolCall) (bool, error) {
 		case text == "":
 			return true, nil
 		case text == "/y":
-			ia.SetMode(ModeYolo)
+			ia.applyMode(ModeYolo)
 			return true, nil
 		case text == "/c":
-			ia.SetMode(ModeConfirm) // prints "Already in confirm mode."
+			ia.applyMode(ModeConfirm) // prints "Already in confirm mode."
+		case text == "/p":
+			ia.applyMode(ModePlan)
+			if err := ia.appendMessage(types.Message{
+				Role:    types.RoleUser,
+				Content: "Commands not executed. Switching to plan mode.",
+			}); err != nil {
+				return false, err
+			}
+			return false, nil
 		case text == "/h":
 			ia.printHelp()
 		case text == "/m":
 			ia.ui.Info("Input is multiline already; use ctrl+e to expand it.")
 		case text == "/u":
-			ia.SetMode(ModeHuman)
+			ia.applyMode(ModeHuman)
 			if err := ia.appendMessage(types.Message{
 				Role:    types.RoleUser,
 				Content: "Commands not executed. Switching to human mode",
@@ -541,6 +591,9 @@ func CommandOf(call types.ToolCall) string {
 }
 
 func (ia *InteractiveAgent) finish(content string) (bool, error) {
+	if ia.cfg.Mode == ModePlan {
+		return ia.finishPlan(content)
+	}
 	if !ia.cfg.ConfirmExit {
 		return true, nil
 	}
@@ -558,9 +611,17 @@ func (ia *InteractiveAgent) finish(content string) (bool, error) {
 			ia.printHelp()
 		case text == "/m":
 			ia.ui.Info("Input is multiline already; use ctrl+e to expand it.")
+		case text == "/p":
+			ia.applyMode(ModePlan)
+			if err := ia.appendMessage(types.Message{
+				Role:    types.RoleUser,
+				Content: "The user asked to switch to plan mode.",
+			}); err != nil {
+				return false, err
+			}
+			return false, nil
 		case text == "/u":
-			ia.cfg.Mode = ModeHuman
-			ia.ui.ModeChanged(ModeHuman)
+			ia.applyMode(ModeHuman)
 			if err := ia.appendMessage(types.Message{
 				Role:    types.RoleUser,
 				Content: "Switched to human mode.",
@@ -570,7 +631,7 @@ func (ia *InteractiveAgent) finish(content string) (bool, error) {
 			return false, nil
 		default:
 			if m, isMode := modeCommand(text); isMode {
-				ia.SetMode(m) // /y, /c: switch and ask again
+				ia.applyMode(m) // /y, /c: switch and ask again
 				continue
 			}
 			if strings.HasPrefix(text, "/") {
@@ -588,11 +649,70 @@ func (ia *InteractiveAgent) finish(content string) (bool, error) {
 	}
 }
 
+// finishPlan handles the end of a plan-mode reply. The user approves the plan
+// ("" in confirm mode, "/y" in yolo mode), sends free-text feedback to keep
+// planning, or switches modes. It never finishes the run; approval hands
+// execution back to the model in the chosen mode.
+func (ia *InteractiveAgent) finishPlan(plan string) (bool, error) {
+	for {
+		ia.ui.Status("review plan")
+		text, err := ia.ui.AskPlan(plan)
+		if err != nil {
+			return false, err
+		}
+		text = strings.TrimSpace(text)
+		switch {
+		case text == "":
+			return false, ia.approvePlan(ModeConfirm)
+		case text == "/y":
+			return false, ia.approvePlan(ModeYolo)
+		case text == "/c":
+			ia.applyMode(ModeConfirm) // switch, then ask again
+		case text == "/p":
+			ia.ui.Info("Already in plan mode.")
+		case text == "/h":
+			ia.printHelp()
+		case text == "/m":
+			ia.ui.Info("Input is multiline already; use ctrl+e to expand it.")
+		case text == "/u":
+			ia.applyMode(ModeHuman)
+			if err := ia.appendMessage(types.Message{
+				Role:    types.RoleUser,
+				Content: "Switched to human mode.",
+			}); err != nil {
+				return false, err
+			}
+			return false, nil
+		case strings.HasPrefix(text, "/"):
+			ia.printHelp()
+		default:
+			if err := ia.appendMessage(types.Message{
+				Role:    types.RoleUser,
+				Content: fmt.Sprintf("The user reviewed the plan with this feedback: %s", ia.expandMentions(text)),
+			}); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+	}
+}
+
+// approvePlan records plan approval and hands execution back to the model in
+// the requested mode.
+func (ia *InteractiveAgent) approvePlan(m Mode) error {
+	ia.applyMode(m)
+	return ia.appendMessage(types.Message{
+		Role:    types.RoleUser,
+		Content: "The user approved the plan. Implement it now.",
+	})
+}
+
 func (ia *InteractiveAgent) printHelp() {
 	ia.ui.Info("Current mode: %s", ia.cfg.Mode)
 	ia.ui.Info("/y — switch to yolo mode (execute LM commands without confirmation)")
 	ia.ui.Info("/c — switch to confirm mode (ask before executing LM commands)")
 	ia.ui.Info("/u — switch to human mode (execute commands issued by the user)")
+	ia.ui.Info("/p — switch to plan mode (read-only exploration; the agent proposes a plan)")
 	ia.ui.Info("/models — browse and switch the active model")
 	ia.ui.Info("/m — expand the input box (multiline editing)")
 	ia.ui.Info("@file — attach a file's contents to your prompt")

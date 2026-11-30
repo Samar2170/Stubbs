@@ -165,6 +165,169 @@ func TestExitDialogNewTaskSwapsComposer(t *testing.T) {
 	}
 }
 
+func TestTaskPromptModeCommandSwitchesMode(t *testing.T) {
+	cases := map[string]agent.Mode{
+		"/u": agent.ModeHuman,
+		"/c": agent.ModeConfirm,
+		"/y": agent.ModeYolo,
+		"/p": agent.ModePlan,
+	}
+	for cmd, want := range cases {
+		m := testModel()
+		var got agent.Mode
+		m.app = &App{modeFn: func(mode agent.Mode) { got = mode }}
+		reply := make(chan inputResult, 1)
+		m.pending = &pendingInput{kind: inTask, reply: reply}
+		m.ta.SetValue(cmd)
+		switchCmd := m.submitPending()
+		if switchCmd == nil {
+			t.Fatalf("%s must return the mode-switch command", cmd)
+		}
+		switchCmd()
+		if got != want {
+			t.Errorf("%s switched to mode %v, want %v", cmd, got, want)
+		}
+		if len(reply) != 0 {
+			t.Errorf("%s must not resolve the task prompt", cmd)
+		}
+		if m.ta.Value() != "" {
+			t.Errorf("%s should clear the composer", cmd)
+		}
+	}
+}
+
+func TestTaskPromptModeCommandNotEchoed(t *testing.T) {
+	m := testModel()
+	m.app = &App{modeFn: func(agent.Mode) {}}
+	reply := make(chan inputResult, 1)
+	m.pending = &pendingInput{kind: inTask, reply: reply}
+	m.ta.SetValue("/p")
+	if cmd := m.submitPending(); cmd != nil {
+		cmd()
+	}
+	for _, b := range m.blocks {
+		if ub, ok := b.(userBlock); ok && strings.TrimSpace(ub.text) == "/p" {
+			t.Error("mode command must not be echoed as a user message")
+		}
+	}
+}
+
+func TestTaskPromptFreeTextStillSubmits(t *testing.T) {
+	m := testModel()
+	switched := false
+	m.app = &App{modeFn: func(agent.Mode) { switched = true }}
+	reply := make(chan inputResult, 1)
+	m.pending = &pendingInput{kind: inTask, reply: reply}
+	m.ta.SetValue("fix the bug /p later")
+	m.submitPending()
+	if switched {
+		t.Error("free text containing a slash token must not switch modes")
+	}
+	if res := <-reply; res.text != "fix the bug /p later" {
+		t.Errorf("task resolved %q", res.text)
+	}
+}
+
+func planDialog(reply chan inputResult) *dialog {
+	return &dialog{kind: dlgPlan, options: planOptions(), reply: reply}
+}
+
+func TestPlanDialogApproveResolvesEmptyText(t *testing.T) {
+	m := testModel()
+	reply := make(chan inputResult, 1)
+	m.dlg = planDialog(reply)
+	m.handleDialogKey("enter") // selected defaults to 0 = approve
+	if res := <-reply; res.text != "" || res.interrupted {
+		t.Errorf("approve should resolve empty text, got %+v", res)
+	}
+	if m.dlg != nil {
+		t.Error("dialog should be closed after resolve")
+	}
+}
+
+func TestPlanDialogYoloResolvesSlashY(t *testing.T) {
+	m := testModel()
+	reply := make(chan inputResult, 1)
+	m.dlg = planDialog(reply)
+	m.handleDialogKey("down") // move to the yolo option
+	m.handleDialogKey("enter")
+	if res := <-reply; res.text != "/y" {
+		t.Errorf("yolo option resolved %q, want /y", res.text)
+	}
+}
+
+func TestPlanDialogFeedbackSwapsToComposer(t *testing.T) {
+	m := testModel()
+	reply := make(chan inputResult, 1)
+	m.dlg = planDialog(reply)
+	m.handleDialogKey("n") // shortcut to the feedback option
+	if m.dlg != nil {
+		t.Fatal("dialog should close when swapping to feedback composer")
+	}
+	if m.pending == nil || m.pending.kind != inReject {
+		t.Fatalf("expected inReject pending, got %+v", m.pending)
+	}
+	m.ta.SetValue("split step 2 in two")
+	m.submitPending()
+	if res := <-reply; res.text != "split step 2 in two" {
+		t.Errorf("feedback resolved %q", res.text)
+	}
+}
+
+func TestPlanDialogHumanResolvesSlashU(t *testing.T) {
+	m := testModel()
+	reply := make(chan inputResult, 1)
+	m.dlg = planDialog(reply)
+	m.handleDialogKey("h") // shortcut to the human-mode option
+	if res := <-reply; res.text != "/u" {
+		t.Errorf("human option resolved %q, want /u", res.text)
+	}
+}
+
+func TestPlanDialogEscInterrupts(t *testing.T) {
+	m := testModel()
+	reply := make(chan inputResult, 1)
+	m.dlg = planDialog(reply)
+	m.handleDialogKey("esc")
+	if res := <-reply; !res.interrupted {
+		t.Errorf("esc should interrupt, got %+v", res)
+	}
+}
+
+func TestPlanDialogRender(t *testing.T) {
+	s := newStyles(loadTheme("tokyo"))
+	d := planDialog(nil)
+	view := d.render(80, s)
+	for _, want := range []string{"plan ready", "Approve", "yolo", "feedback", "human mode"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("plan dialog missing %q", want)
+		}
+	}
+}
+
+func TestCommandsIncludePlanMode(t *testing.T) {
+	m := testModel()
+	found := false
+	for _, c := range m.commands() {
+		if c.name == "/p" {
+			found = true
+			if c.desc != "plan mode" {
+				t.Errorf("/p desc = %q", c.desc)
+			}
+		}
+	}
+	if !found {
+		t.Error("/p missing from the command menu")
+	}
+}
+
+func TestModeBadgePlan(t *testing.T) {
+	s := newStyles(loadTheme("tokyo"))
+	if got := s.modeBadge("plan"); !strings.Contains(got, "plan") {
+		t.Errorf("modeBadge(plan) = %q", got)
+	}
+}
+
 func TestHelpSlashCommandOpensOverlay(t *testing.T) {
 	m := testModel()
 	reply := make(chan inputResult, 1)
