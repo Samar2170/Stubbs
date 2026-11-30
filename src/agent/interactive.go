@@ -124,10 +124,30 @@ type InteractiveAgent struct {
 }
 
 func NewInteractiveAgent(cfg InteractiveConfig, client llm.ModelClient, environ env.Environment, model string, ui UI) (*InteractiveAgent, error) {
+	return newInteractiveAgent(cfg, client, environ, model, ui, nil)
+}
+
+// NewInteractiveAgentOnSession builds an interactive agent that continues a
+// stored transcript instead of opening a fresh one. The conversation is
+// replayed by the UI; Run starts without appending a task.
+func NewInteractiveAgentOnSession(cfg InteractiveConfig, client llm.ModelClient, environ env.Environment, model string, ui UI, sessionID uint) (*InteractiveAgent, error) {
+	s, err := resumeSession(sessionID, model)
+	if err != nil {
+		return nil, err
+	}
+	ia, err := newInteractiveAgent(cfg, client, environ, model, ui, s)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	return ia, nil
+}
+
+func newInteractiveAgent(cfg InteractiveConfig, client llm.ModelClient, environ env.Environment, model string, ui UI, s *Session) (*InteractiveAgent, error) {
 	if ui == nil {
 		return nil, fmt.Errorf("agent: interactive agent requires a UI")
 	}
-	base, err := NewAgent(&cfg.AgentConfig, client, environ, model, false)
+	base, err := NewAgentWithSession(&cfg.AgentConfig, client, environ, model, false, s)
 	if err != nil {
 		return nil, err
 	}
@@ -193,17 +213,28 @@ func (ia *InteractiveAgent) SetModel(model string) {
 	ia.ui.Info("Switched to model %s.", model)
 }
 
+// Run records the task and starts (or continues) the agent loop.
 func (ia *InteractiveAgent) Run(ctx context.Context, task string) (string, error) {
 	defer ia.Close()
+	if err := ia.Agent.appendMessage(types.Message{Role: types.RoleUser, Content: ia.expandMentions(task)}); err != nil {
+		return "", err
+	}
+	return ia.runLoop(ctx)
+}
+
+// Resume continues a loaded session without appending a task: the history
+// ends where the previous run left off.
+func (ia *InteractiveAgent) Resume(ctx context.Context) (string, error) {
+	defer ia.Close()
+	return ia.runLoop(ctx)
+}
+
+func (ia *InteractiveAgent) runLoop(ctx context.Context) (string, error) {
 	a := ia.Agent
 	if a.config.WallTimeLimit > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Second*time.Duration(a.config.WallTimeLimit))
 		defer cancel()
-	}
-
-	if err := a.appendMessage(types.Message{Role: types.RoleUser, Content: ia.expandMentions(task)}); err != nil {
-		return "", err
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -714,6 +745,7 @@ func (ia *InteractiveAgent) printHelp() {
 	ia.ui.Info("/u — switch to human mode (execute commands issued by the user)")
 	ia.ui.Info("/p — switch to plan mode (read-only exploration; the agent proposes a plan)")
 	ia.ui.Info("/models — browse and switch the active model")
+	ia.ui.Info("/sessions — resume a previous session (before the first task)")
 	ia.ui.Info("/m — expand the input box (multiline editing)")
 	ia.ui.Info("@file — attach a file's contents to your prompt")
 	ia.ui.Info("/h — show this help")

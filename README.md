@@ -108,6 +108,7 @@ cat issue.txt | ./stubbs -t -
 |---|---|
 | `/y`, `/c`, `/u`, `/p` | Switch to yolo, confirm, human or plan mode |
 | `/models` | Browse and switch the active model |
+| `/sessions` | Resume a previous session (before the first task) |
 | `/m` | Expand the composer for multiline input |
 | `/h` | Show help |
 | `@` | Open the file/directory picker (fuzzy filter, `enter` to attach) |

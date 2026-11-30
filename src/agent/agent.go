@@ -42,15 +42,28 @@ type Agent struct {
 }
 
 func NewAgent(cfg *AgentConfig, client llm.ModelClient, environ env.Environment, model string, contextEnabled bool) (*Agent, error) {
+	return NewAgentWithSession(cfg, client, environ, model, contextEnabled, nil)
+}
+
+// NewAgentWithSession builds an agent on top of s (a resumed session) instead
+// of opening a fresh transcript. s.Messages carries the loaded history with
+// the system prompt at index 0.
+func NewAgentWithSession(cfg *AgentConfig, client llm.ModelClient, environ env.Environment, model string, contextEnabled bool, s *Session) (*Agent, error) {
 	if cfg == nil {
 		cfg = &AgentConfig{}
 	}
 	if client == nil {
 		return nil, fmt.Errorf("agent: client cannot be nil")
 	}
-	s, err := newSession(model, SYSTEM_TEMPLATE)
-	if err != nil {
-		return nil, err
+	messages := []types.Message{{Role: types.RoleSystem, Content: SYSTEM_TEMPLATE}}
+	if s == nil {
+		var err error
+		s, err = newSession(model, SYSTEM_TEMPLATE)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		messages = s.Messages
 	}
 	a := &Agent{
 		config:      cfg,
@@ -59,7 +72,7 @@ func NewAgent(cfg *AgentConfig, client llm.ModelClient, environ env.Environment,
 		Environment: environ,
 		StartTime:   time.Now(),
 		Session:     s,
-		Messages:    []types.Message{{Role: types.RoleSystem, Content: SYSTEM_TEMPLATE}},
+		Messages:    messages,
 	}
 	if contextEnabled {
 		a.Context = agentcontext.New(SYSTEM_TEMPLATE, "", modelTokenLimit)

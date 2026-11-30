@@ -132,6 +132,7 @@ func (m *model) commands() []slashCommand {
 	cmds := []slashCommand{
 		{name: "/h", desc: "show help"},
 		{name: "/models", desc: "switch model"},
+		{name: "/sessions", desc: "resume a previous session"},
 		{name: "/m", desc: "expand input box"},
 		{name: "/u", desc: "human mode"},
 		{name: "/c", desc: "confirm mode"},

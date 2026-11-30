@@ -29,6 +29,14 @@ interactive agent is `src/agent/interactive.go`; the model loop is
   and `ModelCalls/Cost/Steps` accounting. `query` sends `getMessages()`;
   since the interactive agent constructs with `contextEnabled=false`,
   `Context` is nil and `Messages` is sent as-is.
+- Session transcripts (`src/agent/session.go`): one JSONL record per message
+  (`{timestamp, type, content, tool_call_id, name, tool_calls, model}`),
+  fsynced per append. `ListSessions()` summarizes the directory (newest
+  first, empty/malformed files skipped); `resumeSession(id, model)` replays a
+  transcript for appending, dropping legacy tool records whose call was never
+  stored (pre-`tool_calls` files) and empty legacy assistant records.
+  `NewInteractiveAgentOnSession(...)` + `InteractiveAgent.Resume(ctx)`
+  continue a loaded session without appending a task.
 - `setSystemPrompt` rewrites `Messages[0]` (and `Session.Messages[0]`); mode
   switches rely on it.
 - `Agent.Interceptor` (`func(types.ToolCall) (types.ExecutionOutput, bool)`):
@@ -79,6 +87,13 @@ confirm), `-y`, `-p` in `cmd/stubbs/main.go`.
   channel), `h` selects human mode, `esc`/`ctrl+c` resolve as interrupted.
 - Mode is rendered as a header badge (`styles.modeBadge`); commands menu lists
   `/u /c /y /p`.
+- `/sessions` (task prompt only): fetches `agent.ListSessions` off the Update
+  loop (`App.SetSessionsHandler`), opens the `dlgSessions` picker (paged like
+  `dlgModels`: type-to-filter, windowed rows), and resolves the pending task
+  prompt with `inputResult.resumeID`. `main.go` then swaps in an agent built
+  with `NewInteractiveAgentOnSession` and calls `Resume`; UI callbacks in
+  main.go go through a mutex-guarded accessor so they follow the swap.
+  `App.ShowResumed` replays the last 50 messages as transcript blocks.
 - Text selection/mouse handling is intricate: see the tests in `tui_test.go`
   and `mouse_e2e_test.go` before touching layout/render paths.
 
