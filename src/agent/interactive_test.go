@@ -3,9 +3,13 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"stubbs/src/config"
+	"stubbs/src/llm"
 	"stubbs/src/prompts"
 	"stubbs/src/types"
 )
@@ -366,5 +370,71 @@ func TestConfirmCallsPlanSwitchRejectsCommands(t *testing.T) {
 	}
 	if got := lastUserMessage(ia.Agent); !strings.Contains(got, "Switching to plan mode") {
 		t.Fatalf("plan-switch message missing, got %q", got)
+	}
+}
+
+type stubModel struct {
+	calls int
+	reply types.Message
+}
+
+func (s *stubModel) CompleteText(ctx context.Context, messages []types.Message) (llm.ORChatResponse, error) {
+	s.calls++
+	return llm.ORChatResponse{
+		Choices: []llm.Choice{{Message: llm.ResponseMessage{
+			Role:    types.RoleAssistant,
+			Content: s.reply.Content,
+		}}},
+	}, nil
+}
+
+func TestResumeContinuesLoadedSession(t *testing.T) {
+	dir := t.TempDir()
+	old := config.SessionsDir
+	config.SessionsDir = dir
+	t.Cleanup(func() { config.SessionsDir = old })
+	writeSessionFile(t, dir, "session_77.jsonl", []sessionRecord{
+		{Type: types.RoleUser, Content: "half-done task", Model: "m/1"},
+		{Type: types.RoleAssistant, Content: "progress so far", Model: "m/1"},
+	})
+
+	client := &stubModel{reply: types.Message{Content: "picked up where we left off"}}
+	ia, err := NewInteractiveAgentOnSession(InteractiveConfig{Mode: ModeConfirm}, client, &stubEnv{}, "m/1", &stubUI{}, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := ia.Resume(context.Background())
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if out != "picked up where we left off" {
+		t.Errorf("Resume = %q", out)
+	}
+	if client.calls != 1 {
+		t.Errorf("model called %d times, want 1", client.calls)
+	}
+	hist := ia.Session.History()
+	if len(hist) != 4 { // system + 2 loaded + the new assistant reply
+		t.Fatalf("history has %d messages: %+v", len(hist), hist)
+	}
+	if hist[1].Content != "half-done task" || hist[2].Content != "progress so far" {
+		t.Errorf("loaded history not in order: %+v", hist)
+	}
+	// Resume must not append a user task before the first model call.
+	if hist[3].Role != types.RoleAssistant {
+		t.Errorf("Resume appended %q before the model reply", hist[3].Role)
+	}
+}
+
+func TestNewInteractiveAgentOnSessionEmptyFails(t *testing.T) {
+	dir := t.TempDir()
+	old := config.SessionsDir
+	config.SessionsDir = dir
+	t.Cleanup(func() { config.SessionsDir = old })
+	if err := os.WriteFile(filepath.Join(dir, "session_1.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewInteractiveAgentOnSession(InteractiveConfig{}, &stubModel{}, &stubEnv{}, "m", &stubUI{}, 1); err == nil {
+		t.Fatal("expected an error for an empty session file")
 	}
 }

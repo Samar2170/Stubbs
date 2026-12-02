@@ -37,6 +37,7 @@ const (
 
 type inputResult struct {
 	text        string
+	resumeID    uint // /sessions: resume this stored session instead of a new task
 	interrupted bool // ctrl-c while this prompt was pending
 	aborted     bool // ctrl-c at comment/limits/reject prompt: abort the run
 	cancelled   bool // "q" at the limits prompt: end the run
@@ -85,6 +86,10 @@ type modelsLoadedMsg struct {
 	models []ModelChoice
 	err    error
 }
+type sessionsLoadedMsg struct {
+	sessions []agent.SessionSummary
+	err      error
+}
 type modelSwitchedMsg struct {
 	id  string
 	err error
@@ -118,15 +123,16 @@ type Options struct {
 // App implements agent.UI on top of a full-screen Bubble Tea program.
 // Ask* methods block on a reply channel that the Update loop resolves.
 type App struct {
-	prog      *tea.Program
-	interrupt func()
-	modelsFn  func() ([]ModelChoice, error)
-	switchFn  func(id string) error
-	modeFn    func(agent.Mode)
-	memory    *MemoryHandlers
-	autoQuit  bool
-	closed    chan struct{}
-	closeOnce sync.Once
+	prog       *tea.Program
+	interrupt  func()
+	modelsFn   func() ([]ModelChoice, error)
+	switchFn   func(id string) error
+	modeFn     func(agent.Mode)
+	sessionsFn func() ([]agent.SessionSummary, error)
+	memory     *MemoryHandlers
+	autoQuit   bool
+	closed     chan struct{}
+	closeOnce  sync.Once
 }
 
 func New(opts Options) *App {
@@ -151,6 +157,9 @@ func New(opts Options) *App {
 
 // SetInterrupt wires Ctrl-C to the agent (call after the agent is built).
 func (a *App) SetInterrupt(f func()) { a.interrupt = f }
+
+// SetSessionsHandler wires the transcript scan used by the /sessions picker.
+func (a *App) SetSessionsHandler(fn func() ([]agent.SessionSummary, error)) { a.sessionsFn = fn }
 
 // SetModelHandlers wires the model catalog fetch and the switch callbacks used
 // by the /models picker.
@@ -180,15 +189,67 @@ func (a *App) Run() error {
 // Quit asks the TUI to stop; safe to call from any goroutine.
 func (a *App) Quit() { a.prog.Quit() }
 
-// AwaitTask blocks until the user submits the initial task.
-func (a *App) AwaitTask() (string, error) {
-	return a.ask(inTask, "What do you want to do?")
+// AwaitTask blocks until the user submits the initial task. It also returns
+// the stored session id when the user picked one to resume via /sessions
+// instead of typing a task.
+func (a *App) AwaitTask() (task string, resumeID uint, err error) {
+	reply := make(chan inputResult, 1)
+	a.prog.Send(inputReqMsg{kind: inTask, title: "What do you want to do?", reply: reply})
+	var res inputResult
+	select {
+	case res = <-reply:
+	case <-a.closed:
+		return "", 0, agent.ErrInterrupted
+	}
+	switch {
+	case res.aborted:
+		return "", 0, agent.ErrAborted
+	case res.interrupted:
+		return "", 0, agent.ErrInterrupted
+	}
+	return res.text, res.resumeID, nil
 }
 
 // ShowUser displays a user message in the transcript (e.g. a task passed on
 // the command line). Messages typed in the TUI are echoed automatically.
 func (a *App) ShowUser(text string) {
 	a.prog.Send(blockMsg{userBlock{text: text}})
+}
+
+// maxReplayMessages caps how much of a resumed session is replayed into the
+// transcript; the full history still goes to the model.
+const maxReplayMessages = 50
+
+// ShowResumed replays the tail of a resumed session so the user can see where
+// the conversation picks up. Blocks are marked as history: no fake step
+// headers, and tool output starts collapsed.
+func (a *App) ShowResumed(id uint, msgs []types.Message) {
+	shown := msgs
+	if len(shown) > maxReplayMessages {
+		shown = shown[len(shown)-maxReplayMessages:]
+		a.prog.Send(blockMsg{infoBlock{text: fmt.Sprintf(
+			"resumed session %d · %d messages (showing last %d)", id, len(msgs), len(shown))}})
+	} else {
+		a.prog.Send(blockMsg{infoBlock{text: fmt.Sprintf("resumed session %d · %d messages", id, len(msgs))}})
+	}
+	for _, msg := range shown {
+		switch msg.Role {
+		case types.RoleUser:
+			a.prog.Send(blockMsg{userBlock{text: msg.Content}})
+		case types.RoleAssistant:
+			calls := make([]string, len(msg.ToolCalls))
+			for i, call := range msg.ToolCalls {
+				calls[i] = agent.CommandOf(call)
+			}
+			a.prog.Send(blockMsg{assistantBlock{content: msg.Content, calls: calls, replayed: true}})
+		case types.RoleTool:
+			a.prog.Send(blockMsg{toolBlock{
+				name: msg.Name,
+				cmd:  msg.Name,
+				out:  types.ExecutionOutput{Output: msg.Content},
+			}})
+		}
+	}
 }
 
 // Finish reports the run outcome and lets the user quit with ctrl-c.
@@ -367,28 +428,29 @@ type model struct {
 	selHead     int // selection head line
 	// selAnchorCol and selHeadCol are display-cell columns within the anchor
 	// and head lines; they turn line-granularity selection into exact spans.
-	selAnchorCol int
-	selHeadCol   int
-	selecting    bool
-	moved        bool // drag moved since the press (distinguishes a click)
-	stick        bool // follow the bottom of the transcript
-	showTools    bool // global expand/collapse for tool output (start expanded)
-	dirty        bool
-	vp           viewport.Model
-	ta           textarea.Model
-	sp           spinner.Model
-	status       string
-	statusErr    bool
-	working      bool
-	doneOk       bool
-	mode         agent.Mode
-	steps        int
-	cost         float32
-	pending      *pendingInput
-	menu         commandMenu
-	dlg          *dialog
-	expanded     bool
-	done         bool
+	selAnchorCol    int
+	selHeadCol      int
+	selecting       bool
+	moved           bool // drag moved since the press (distinguishes a click)
+	stick           bool // follow the bottom of the transcript
+	showTools       bool // global expand/collapse for tool output (start expanded)
+	dirty           bool
+	vp              viewport.Model
+	ta              textarea.Model
+	sp              spinner.Model
+	status          string
+	statusErr       bool
+	working         bool
+	doneOk          bool
+	mode            agent.Mode
+	steps           int
+	cost            float32
+	pending         *pendingInput
+	menu            commandMenu
+	dlg             *dialog
+	expanded        bool
+	done            bool
+	loadingSessions bool // /sessions scan in flight; swallows submits
 
 	workdir       string
 	readSecrets   bool
@@ -474,6 +536,27 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.statusErr = false
 		m.status = "model: " + msg.id
+		return m, nil
+
+	case sessionsLoadedMsg:
+		m.working = false
+		m.loadingSessions = false
+		if m.pending == nil || m.pending.kind != inTask {
+			return m, nil // the prompt went away while scanning; drop the result
+		}
+		if msg.err != nil {
+			m.statusErr = true
+			m.status = "could not load sessions: " + msg.err.Error()
+			return m, nil
+		}
+		if len(msg.sessions) == 0 {
+			m.status = "no previous sessions"
+			return m, nil
+		}
+		m.status = ""
+		m.statusErr = false
+		m.dlg = newSessionsDialog(msg.sessions)
+		m.layout()
 		return m, nil
 
 	case repoMapMsg:
@@ -738,7 +821,7 @@ func (m *model) updateTA(msg tea.Msg) tea.Cmd {
 
 func (m *model) handleDialogKey(key string) (tea.Model, tea.Cmd) {
 	d := m.dlg
-	if d.kind == dlgModels {
+	if d.paged() {
 		switch key {
 		case "ctrl+c":
 			if m.done {
@@ -890,6 +973,17 @@ func (m *model) pickDialogOption() tea.Cmd {
 	if d.kind == dlgModels {
 		return m.switchModel(o.text)
 	}
+	if d.kind == dlgSessions {
+		id, err := strconv.ParseUint(strings.TrimSpace(o.text), 10, 64)
+		if err != nil {
+			m.statusErr = true
+			m.status = "bad session id: " + o.text
+			return nil
+		}
+		m.dlg = nil
+		m.resolve(inputResult{resumeID: uint(id)})
+		return nil
+	}
 	switch o.action {
 	case dlgReject:
 		title, ph := "Rejecting — what went wrong?", m.placeholderFor(inReject)
@@ -926,6 +1020,18 @@ func (m *model) switchModel(id string) tea.Cmd {
 			return modelSwitchedMsg{id: id, err: err}
 		}
 		return modelSwitchedMsg{id: id}
+	}
+}
+
+// loadSessions scans the stored transcripts off the Update loop.
+func (m *model) loadSessions() tea.Cmd {
+	app := m.app
+	return func() tea.Msg {
+		if app == nil || app.sessionsFn == nil {
+			return sessionsLoadedMsg{err: errors.New("sessions are not wired up")}
+		}
+		sessions, err := app.sessionsFn()
+		return sessionsLoadedMsg{sessions: sessions, err: err}
 	}
 }
 
@@ -1102,6 +1208,11 @@ func (m *model) submitPending() tea.Cmd {
 		return nil
 	}
 	trimmedText := strings.TrimSpace(text)
+	// A /sessions scan is in flight; submitting now would resolve the task
+	// prompt (an empty one aborts the run) before the picker even opens.
+	if m.loadingSessions {
+		return nil
+	}
 	// TUI-side: /m just expands the (already multiline) input box.
 	if trimmedText == "/m" {
 		m.expanded = true
@@ -1125,6 +1236,24 @@ func (m *model) submitPending() tea.Cmd {
 		m.statusErr = false
 		m.status = "loading models…"
 		return m.loadModels()
+	}
+	// TUI-side: /sessions opens the resume picker instead of going to the
+	// agent. It only makes sense before a run started, where the picked id
+	// replaces the task as what the pending prompt resolves with.
+	if trimmedText == "/sessions" {
+		m.ta.Reset()
+		m.menu.close()
+		if m.pending.kind != inTask {
+			m.statusErr = true
+			m.status = "/sessions is only available before the first task"
+			return nil
+		}
+		m.statusErr = false
+		m.working = true
+		m.loadingSessions = true
+		m.status = "loading sessions…"
+		m.layout()
+		return m.loadSessions()
 	}
 	// TUI-side memory commands never reach the agent.
 	if cmd, handled := m.memoryCommand(trimmedText); handled {
@@ -1179,6 +1308,7 @@ func (m *model) resetPrompt() {
 	m.status = ""
 	m.statusErr = false
 	m.working = false
+	m.loadingSessions = false
 	m.menu.close()
 	m.closeMention()
 	m.ta.Reset()

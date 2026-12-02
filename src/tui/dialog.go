@@ -3,7 +3,11 @@ package tui
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+
+	"stubbs/src/agent"
 )
 
 // dialogKind selects which bottom-sheet modal is active.
@@ -15,6 +19,7 @@ const (
 	dlgExit
 	dlgModels
 	dlgPlan
+	dlgSessions
 )
 
 // dlgAction describes what picking an option does.
@@ -43,7 +48,7 @@ type dialog struct {
 	selected int
 }
 
-const maxModelRows = 12
+const maxDialogRows = 12
 
 func newModelsDialog(models []ModelChoice) *dialog {
 	opts := make([]dlgOption, 0, len(models))
@@ -79,20 +84,41 @@ func (d *dialog) applyFilter() {
 	}
 }
 
-// visibleOptions returns the slice of options to draw and its offset. The
-// models picker is windowed around the selection so long catalogs stay usable.
+// paged dialogs (model and session pickers) show a filterable, windowed
+// option list and take over typing for the filter.
+func (d *dialog) paged() bool {
+	return d.kind == dlgModels || d.kind == dlgSessions
+}
+
+// newSessionsDialog lists resumable sessions, newest first.
+func newSessionsDialog(sessions []agent.SessionSummary) *dialog {
+	opts := make([]dlgOption, 0, len(sessions))
+	for _, s := range sessions {
+		when := s.CreatedAt.Format(time.DateTime)
+		model := s.Model
+		if model == "" {
+			model = "unknown model"
+		}
+		label := fmt.Sprintf("%s · %d msgs · %s · %s", when, s.Messages, model, s.Preview)
+		opts = append(opts, dlgOption{label: label, text: strconv.FormatUint(uint64(s.Id), 10)})
+	}
+	return &dialog{kind: dlgSessions, all: opts, options: opts}
+}
+
+// visibleOptions returns the slice of options to draw and its offset. Paged
+// dialogs are windowed around the selection so long catalogs stay usable.
 func (d *dialog) visibleOptions() ([]dlgOption, int) {
-	if d.kind != dlgModels || len(d.options) <= maxModelRows {
+	if !d.paged() || len(d.options) <= maxDialogRows {
 		return d.options, 0
 	}
-	off := d.selected - maxModelRows/2
+	off := d.selected - maxDialogRows/2
 	if off < 0 {
 		off = 0
 	}
-	if off > len(d.options)-maxModelRows {
-		off = len(d.options) - maxModelRows
+	if off > len(d.options)-maxDialogRows {
+		off = len(d.options) - maxDialogRows
 	}
-	return d.options[off : off+maxModelRows], off
+	return d.options[off : off+maxDialogRows], off
 }
 
 func confirmOptions() []dlgOption {
@@ -172,12 +198,24 @@ func (d *dialog) render(width int, s styles) string {
 			lines = append(lines, s.faint.Render("type to filter"))
 		}
 		lines = append(lines, "")
+	case dlgSessions:
+		lines = append(lines, s.agent.Render("resume a previous session"))
+		if d.filter != "" {
+			lines = append(lines, s.info.Render("filter: "+d.filter))
+		} else {
+			lines = append(lines, s.faint.Render("type to filter"))
+		}
+		lines = append(lines, "")
 	default: // exit
 		lines = append(lines, s.agent.Render("agent wants to finish"), "")
 	}
 	opts, offset := d.visibleOptions()
-	if d.kind == dlgModels && len(d.options) == 0 {
-		lines = append(lines, s.faint.Render("  no matches"))
+	if d.paged() && len(d.options) == 0 {
+		msg := "  no matches"
+		if d.kind == dlgSessions && d.filter == "" {
+			msg = "  no previous sessions"
+		}
+		lines = append(lines, s.faint.Render(msg))
 	}
 	for i, o := range opts {
 		if offset+i == d.selected {
@@ -186,7 +224,7 @@ func (d *dialog) render(width int, s styles) string {
 			lines = append(lines, s.option.Render("  "+o.label))
 		}
 	}
-	if d.kind == dlgModels {
+	if d.paged() {
 		lines = append(lines, "", s.faint.Render(fmt.Sprintf("%d/%d", min(d.selected+1, len(d.options)), len(d.options))))
 		lines = append(lines, s.faint.Render("↑/↓ move · type to filter · enter select · esc cancel"))
 		return s.dialog.Render(wrapAt(cw).Render(strings.Join(lines, "\n")))

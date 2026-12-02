@@ -149,12 +149,35 @@ func run() error {
 		Workdir:     workdir,
 		ReadSecrets: *readSecretsF,
 	})
+	// The UI callbacks go through current() rather than bound method values:
+	// /sessions replaces the agent mid-prompt, and the wiring must follow.
+	var agentMu sync.Mutex
+	var currentAgent *agent.InteractiveAgent
+	current := func() *agent.InteractiveAgent {
+		agentMu.Lock()
+		defer agentMu.Unlock()
+		return currentAgent
+	}
+	setCurrent := func(a *agent.InteractiveAgent) {
+		agentMu.Lock()
+		defer agentMu.Unlock()
+		currentAgent = a
+	}
 	ia, err := agent.NewInteractiveAgent(iCfg, client, environ, model, app)
 	if err != nil {
 		return err
 	}
-	app.SetInterrupt(ia.Interrupt)
-	app.SetModeHandler(ia.SetMode)
+	setCurrent(ia)
+	app.SetInterrupt(func() {
+		if a := current(); a != nil {
+			a.Interrupt()
+		}
+	})
+	app.SetModeHandler(func(m agent.Mode) {
+		if a := current(); a != nil {
+			a.SetMode(m)
+		}
+	})
 	app.SetModelHandlers(func() ([]tui.ModelChoice, error) {
 		mctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -168,9 +191,12 @@ func run() error {
 		}
 		return out, nil
 	}, func(id string) error {
-		ia.SetModel(id) // updates the client, the agent, the session and the header
+		if a := current(); a != nil {
+			a.SetModel(id) // updates the client, the agent, the session and the header
+		}
 		return config.SaveModel(id)
 	})
+	app.SetSessionsHandler(agent.ListSessions)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -184,8 +210,9 @@ func run() error {
 	go func() {
 		defer wg.Done()
 		runTask := task
+		resumeID := uint(0)
 		if runTask == "" {
-			t, err := app.AwaitTask()
+			t, id, err := app.AwaitTask()
 			if err != nil {
 				if errors.Is(err, agent.ErrInterrupted) {
 					app.Quit()
@@ -194,19 +221,48 @@ func run() error {
 				app.Finish("", err)
 				return
 			}
-			if strings.TrimSpace(t) == "" {
+			if id != 0 {
+				// /sessions: continue a stored transcript. The just-created
+				// session was never used, so an empty file is removed to keep
+				// the resume list clean.
+				if old := current(); old != nil {
+					old.Close()
+					if fi, err := os.Stat(agent.SessionPath(old.Session.Id)); err == nil && fi.Size() == 0 {
+						os.Remove(agent.SessionPath(old.Session.Id))
+					}
+				}
+				resumed, err := agent.NewInteractiveAgentOnSession(iCfg, client, environ, model, app, id)
+				if err != nil {
+					app.Finish("", err)
+					return
+				}
+				setCurrent(resumed)
+				ia = resumed
+				resumeID = id
+				app.ShowResumed(id, resumed.Session.History())
+			} else if strings.TrimSpace(t) == "" {
 				app.Finish("", agent.ErrAborted)
 				return
+			} else {
+				runTask = t
 			}
-			runTask = t
 		} else {
 			// CLI-provided task: the TUI didn't echo it, show it now.
 			app.ShowUser(runTask)
 		}
-		out, runErr = ia.Run(ctx, runTask)
+		running := current()
+		if running == nil {
+			app.Finish("", errors.New("no agent to run"))
+			return
+		}
+		if resumeID != 0 {
+			out, runErr = running.Resume(ctx)
+		} else {
+			out, runErr = running.Run(ctx, runTask)
+		}
 		app.Finish(out, runErr)
 		if *outputF != "" {
-			writeRun(*outputF, ia, out, runErr)
+			writeRun(*outputF, running, out, runErr)
 		}
 	}()
 

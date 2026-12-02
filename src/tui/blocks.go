@@ -49,14 +49,20 @@ type assistantBlock struct {
 	cost    float32
 	content string
 	calls   []string
+	// replayed marks blocks shown when resuming a session: they carry no new
+	// accounting, so the step/cost header is suppressed.
+	replayed bool
 }
 
 func (b assistantBlock) render(width int, s styles) string {
 	s.lastWidth = width
 	var out []string
-	header := s.agent.Render("stubbs") +
-		s.faint.Render(fmt.Sprintf(" · step %d · $%.4f", b.step, b.cost))
-	out = append(out, header)
+	if b.replayed {
+		out = append(out, s.agent.Render("stubbs")+s.faint.Render(" · earlier"))
+	} else {
+		out = append(out, s.agent.Render("stubbs")+
+			s.faint.Render(fmt.Sprintf(" · step %d · $%.4f", b.step, b.cost)))
+	}
 	if c := strings.TrimSpace(b.content); c != "" {
 		out = append(out, "", c)
 	}
@@ -73,6 +79,9 @@ type toolBlock struct {
 	cmd      string
 	out      types.ExecutionOutput
 	expanded bool
+	// replayed marks blocks shown when resuming a session: they carry no
+	// fresh exit code or duration, so those are not rendered.
+	replayed bool
 }
 
 func (b toolBlock) render(width int, s styles) string {
@@ -82,7 +91,11 @@ func (b toolBlock) render(width int, s styles) string {
 	if b.cmd != "" {
 		title += s.faint.Render("  " + firstLine(b.cmd))
 	}
-	title += s.faint.Render(fmt.Sprintf("  exit %d · %s", b.out.Code, shortDur(b.out.Duration)))
+	if b.replayed {
+		title += s.faint.Render("  earlier")
+	} else {
+		title += s.faint.Render(fmt.Sprintf("  exit %d · %s", b.out.Code, shortDur(b.out.Duration)))
+	}
 	parts = append(parts, title)
 	if b.expanded {
 		if o := strings.TrimSpace(b.out.Output); o != "" {
